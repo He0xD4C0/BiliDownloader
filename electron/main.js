@@ -13,6 +13,8 @@ function configureApplicationPaths() {
     dataDirectory = path.join(roamingDirectory, 'BiliDownloader')
   } else if (process.platform === 'linux') {
     dataDirectory = path.join(os.homedir(), '.local', 'share', 'BiliDownloader')
+  } else if (process.platform === 'darwin') {
+    dataDirectory = path.join(app.getPath('appData'), 'bilidownloader')
   }
 
   if (!dataDirectory) return
@@ -21,6 +23,12 @@ function configureApplicationPaths() {
 }
 
 configureApplicationPaths()
+
+// 避免多个实例同时写入 application-state.json。
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+if (!hasSingleInstanceLock) {
+  app.quit()
+}
 
 const applicationService = new ApplicationService()
 
@@ -129,7 +137,22 @@ async function createTray() {
 
 // 创建应用菜单
 function createApplicationMenu() {
+  const isMac = process.platform === 'darwin'
   const template = [
+    ...(isMac ? [{
+      label: 'BiliDownloader',
+      submenu: [
+        { label: '关于 BiliDownloader', role: 'about' },
+        { type: 'separator' },
+        { label: '服务', role: 'services' },
+        { type: 'separator' },
+        { label: '隐藏 BiliDownloader', role: 'hide' },
+        { label: '隐藏其他', role: 'hideOthers' },
+        { label: '全部显示', role: 'unhide' },
+        { type: 'separator' },
+        { label: '退出 BiliDownloader', accelerator: 'Command+Q', role: 'quit' }
+      ]
+    }] : []),
     {
       label: '文件',
       submenu: [
@@ -140,12 +163,14 @@ function createApplicationMenu() {
             mainWindow?.webContents.send('new-download')
           }
         },
-        { type: 'separator' },
-        {
-          label: '退出',
-          accelerator: 'CmdOrCtrl+Q',
-          role: 'quit'
-        }
+        ...(isMac ? [] : [
+          { type: 'separator' },
+          {
+            label: '退出',
+            accelerator: 'CmdOrCtrl+Q',
+            role: 'quit'
+          }
+        ])
       ]
     },
     {
@@ -171,7 +196,11 @@ function createApplicationMenu() {
         { label: '放大', accelerator: 'CmdOrCtrl+=', role: 'zoomIn' },
         { label: '缩小', accelerator: 'CmdOrCtrl+-', role: 'zoomOut' },
         { type: 'separator' },
-        { label: '全屏切换', accelerator: 'F11', role: 'togglefullscreen' }
+        {
+          label: '全屏切换',
+          accelerator: isMac ? 'Control+Command+F' : 'F11',
+          role: 'togglefullscreen'
+        }
       ]
     },
     {
@@ -213,8 +242,29 @@ function createApplicationMenu() {
   Menu.setApplicationMenu(menu)
 }
 
+if (hasSingleInstanceLock) {
+  app.on('second-instance', () => {
+    if (!mainWindow) {
+      if (app.isReady()) createWindow()
+      return
+    }
+    if (mainWindow.isMinimized()) mainWindow.restore()
+    if (!mainWindow.isVisible()) mainWindow.show()
+    mainWindow.focus()
+  })
+}
+
 // 当 Electron 完成初始化时调用
 app.whenReady().then(() => {
+  if (!hasSingleInstanceLock) return
+  if (process.platform === 'darwin') {
+    app.setAboutPanelOptions({
+      applicationName: 'BiliDownloader',
+      applicationVersion: app.getVersion(),
+      version: app.getVersion(),
+      credits: 'B 站视频下载工具'
+    })
+  }
   applicationService.initialize()
   applicationService.on('download-update', (task) => {
     mainWindow?.webContents.send('download-update', task)

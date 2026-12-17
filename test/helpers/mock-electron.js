@@ -13,6 +13,7 @@ function makeMockApp(overrides = {}) {
     getPath: (name) => {
       if (name === 'userData') return path.join(os.tmpdir(), 'bili-test-userdata-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8))
       if (name === 'home') return os.homedir()
+      if (name === 'downloads') return path.join(os.tmpdir(), 'bili-test-downloads')
       return os.tmpdir()
     },
     isPackaged: false,

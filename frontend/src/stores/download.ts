@@ -18,6 +18,7 @@ export interface DownloadTask {
   planned_quality_name?: string | null
   actual_quality_name?: string | null
   resume_state?: 'restart_required' | null
+  audio_only?: boolean
   format: string
   file_path: string | null
   file_size: number | null
@@ -62,9 +63,12 @@ export interface DownloadSettings {
   proxy_url: string | null
 }
 
+export type TaskView = 'all' | 'downloading' | 'pending' | 'paused' | 'completed' | 'failed'
+
 export const useDownloadStore = defineStore('download', () => {
   // 状态
   const tasks: Ref<DownloadTask[]> = ref([])
+  const activeTaskView: Ref<TaskView> = ref('all')
   const maxConcurrentDownloads: Ref<number> = ref(4)
   const stats: Ref<DownloadStats | null> = ref(null)
   const settings: Ref<DownloadSettings> = ref({
@@ -112,6 +116,10 @@ export const useDownloadStore = defineStore('download', () => {
   )
   
   // 方法
+  const setActiveTaskView = (view: TaskView) => {
+    activeTaskView.value = view
+  }
+
   // The workbench filters, pages, and performs bulk operations on the full local queue.
   const fetchTasks = async (status?: string, page: number = 1, pageSize: number = Number.MAX_SAFE_INTEGER) => {
     try {
@@ -151,6 +159,7 @@ export const useDownloadStore = defineStore('download', () => {
     download_path?: string
     auto_merge?: boolean
     delete_temp_files?: boolean
+    audio_only?: boolean
   }) => {
     try {
       const response = await api.post<DownloadTask>('/download/start', downloadData)
@@ -175,6 +184,7 @@ export const useDownloadStore = defineStore('download', () => {
     download_path?: string
     auto_merge?: boolean
     delete_temp_files?: boolean
+    audio_only?: boolean
   }) => {
     try {
       const response = await api.post<{ message?: string; tasks: DownloadTask[] }>('/download/start-batch', downloadData)
@@ -327,6 +337,7 @@ export const useDownloadStore = defineStore('download', () => {
   return {
     // 状态
     tasks,
+    activeTaskView,
     activeTasks,
     maxConcurrentDownloads,
     downloadSpeed,
@@ -341,6 +352,7 @@ export const useDownloadStore = defineStore('download', () => {
     pausedTasks,
     
     // 方法
+    setActiveTaskView,
     fetchTasks,
     fetchTask,
     startDownload,

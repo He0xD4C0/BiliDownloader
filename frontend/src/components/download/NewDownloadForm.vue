@@ -50,7 +50,7 @@
       <div class="download-options">
         <div class="quality-field">
           <label for="download-quality">画质</label>
-          <el-select id="download-quality" v-model="form.quality" :disabled="working" placeholder="暂无可用画质">
+          <el-select id="download-quality" v-model="form.quality" :disabled="working || form.audioOnly" placeholder="暂无可用画质">
             <el-option
               v-for="quality in videoInfo.available_qualities"
               :key="quality.qn"
@@ -58,6 +58,7 @@
               :value="quality.qn"
             />
           </el-select>
+          <p v-if="form.audioOnly" class="form-tip">仅下载音频，忽略视频画质。</p>
           <p v-if="qualityFallback" class="form-tip">{{ qualityFallback }}</p>
           <p v-if="!videoInfo.available_qualities.length" class="form-tip field-error">
             第 {{ initialPage }} 集暂无可用画质。请修改链接后重试。
@@ -136,6 +137,7 @@
             </div>
             <el-checkbox v-model="form.autoMerge" :disabled="working" label="自动合并音视频" />
             <el-checkbox v-model="form.deleteTempFiles" :disabled="working" label="下载完成后删除临时文件" />
+            <el-checkbox v-model="form.audioOnly" :disabled="working" label="只下载音频" />
           </div>
         </el-collapse-item>
       </el-collapse>
@@ -156,7 +158,7 @@
           <el-button :disabled="creating" @click="emit('cancel')">取消</el-button>
           <el-button
             type="primary"
-            :disabled="!form.selectedCids.length || form.quality === null || choosingPath"
+            :disabled="!form.selectedCids.length || (!form.audioOnly && form.quality === null) || choosingPath"
             :loading="checking || creating"
             @click="submitDownload"
           >{{ downloadLabel }}</el-button>
@@ -251,16 +253,20 @@ const form = reactive({
   downloadPath: downloadStore.settings.default_download_path,
   downloadToSubdir: true,
   autoMerge: downloadStore.settings.auto_merge,
-  deleteTempFiles: downloadStore.settings.delete_temp_files
+  deleteTempFiles: downloadStore.settings.delete_temp_files,
+  audioOnly: false
 })
 
 const working = computed(() => parsing.value || checking.value || creating.value)
 const isMultiPage = computed(() => (videoInfo.value?.pages.length ?? 0) > 1)
 const initialPage = computed(() => videoInfo.value?.pages.find(page => page.cid === videoInfo.value?.selected_cid)?.page)
 const selectedPage = computed(() => videoInfo.value?.pages.find(page => form.selectedCids.includes(page.cid)))
-const filenameExample = computed(() => form.downloadToSubdir
-  ? selectedPage.value?.grouped_filename
-  : selectedPage.value?.flat_filename)
+const filenameExample = computed(() => {
+  const example = form.downloadToSubdir
+    ? selectedPage.value?.grouped_filename
+    : selectedPage.value?.flat_filename
+  return form.audioOnly && example ? example.replace(/\.mp4$/i, '.m4a') : example
+})
 const outputDirectory = computed(() => {
   const example = filenameExample.value
   if (!form.downloadToSubdir || !isMultiPage.value || !example) return form.downloadPath
@@ -276,13 +282,16 @@ const pathDisplay = computed(() => {
     : { prefix: directory.slice(0, split), end: directory.slice(split) }
 })
 const filenameRule = computed(() => {
-  if (!isMultiPage.value) return '视频标题.mp4'
-  return form.downloadToSubdir ? '视频标题 / 分集号 - 分集名称.mp4' : '视频标题 - 分集号 - 分集名称.mp4'
+  const extension = form.audioOnly ? '.m4a' : '.mp4'
+  if (!isMultiPage.value) return '视频标题' + extension
+  return form.downloadToSubdir
+    ? '视频标题 / 分集号 - 分集名称' + extension
+    : '视频标题 - 分集号 - 分集名称' + extension
 })
 const qualityLabel = (quality: Quality) => quality.desc ? quality.name + '（' + quality.desc + '）' : quality.name
 const qualityFallback = computed(() => {
   const video = videoInfo.value
-  if (!video?.selected_quality || video.selected_quality.qn === video.preferred_quality.qn ||
+  if (form.audioOnly || !video?.selected_quality || video.selected_quality.qn === video.preferred_quality.qn ||
       form.quality !== video.selected_quality.qn) return ''
   return '当前无法下载 ' + video.preferred_quality.name + '，已选 ' + qualityLabel(video.selected_quality) + '。'
 })
@@ -292,11 +301,12 @@ const audioQualities = computed(() => [
   { value: 30280, label: '普通音质（64 Kbps）' },
   ...(videoInfo.value?.login_status === 2 ? [{ value: 30251, label: 'Hi-Res 无损' }] : [])
 ])
-const fallbacks = computed(() => confirmedPreview.value.filter(item => item.quality?.qn !== form.quality))
+const fallbacks = computed(() => form.audioOnly ? [] : confirmedPreview.value.filter(item => item.quality?.qn !== form.quality))
 const downloadLabel = computed(() => {
   if (checking.value) return '正在核对分集画质'
   if (creating.value) return '正在添加下载任务'
-  return (fallbacks.value.length ? '确认下载 ' : '下载 ') + form.selectedCids.length + ' 集'
+  const unit = form.audioOnly ? ' 个音频' : ' 集'
+  return (fallbacks.value.length ? '确认下载 ' : '下载 ') + form.selectedCids.length + unit
 })
 
 const focusUrl = () => urlInput.value?.focus()
@@ -416,7 +426,7 @@ const formatDuration = (seconds: number) => {
   return minutes + ':' + String(remainder).padStart(2, '0')
 }
 
-watch([() => form.selectedCids, () => form.quality, () => form.audioQuality], () => {
+watch([() => form.selectedCids, () => form.quality, () => form.audioQuality, () => form.audioOnly], () => {
   confirmedPreview.value = []
   submitError.value = ''
 })
@@ -428,7 +438,8 @@ const submitDownload = async () => {
   const video = videoInfo.value
   const quality = form.quality
   const cids = [...form.selectedCids]
-  if (props.open === false || !video || quality === null || !cids.length || working.value || choosingPath.value) return
+  if (props.open === false || !video || (!form.audioOnly && quality === null) || !cids.length ||
+      working.value || choosingPath.value) return
   const attempt = ++previewAttempt
   submitError.value = ''
 
@@ -437,25 +448,28 @@ const submitDownload = async () => {
     if (!preview.length) {
       checking.value = true
       preview = await api.post<CheckedPage[]>('/download/preview', {
-        bvid: video.bvid, aid: video.aid, cids, quality, audio_quality: form.audioQuality
+        bvid: video.bvid, aid: video.aid, cids, quality: quality ?? 80,
+        audio_quality: form.audioQuality, audio_only: form.audioOnly
       })
       if (!mounted || attempt !== previewAttempt) return
       const blocked = preview.filter(item => item.status !== 'ready')
       if (blocked.length) {
         submitError.value = blocked.map(item => '第 ' + item.page + ' 集' + (
-          item.status === 'no_stream' ? '暂无可下载的视频流' : '暂时无法核对画质'
+          item.status === 'no_stream'
+            ? (form.audioOnly ? '暂无可下载的音频流' : '暂无可下载的视频流')
+            : '暂时无法核对画质'
         )).join('，') + '。请调整选集或重试。'
         return
       }
       confirmedPreview.value = preview
-      if (preview.some(item => item.quality?.qn !== quality)) return
+      if (!form.audioOnly && preview.some(item => item.quality?.qn !== quality)) return
     }
 
     creating.value = true
     emit('creating', true)
     checking.value = false
     const payload = {
-      bvid: video.bvid, aid: video.aid, quality,
+      bvid: video.bvid, aid: video.aid, quality: quality ?? 80, audio_only: form.audioOnly,
       quality_by_cid: Object.fromEntries(preview.map(item => [item.cid, item.quality?.qn])),
       audio_quality: form.audioQuality,
       download_to_subdir: form.downloadToSubdir,

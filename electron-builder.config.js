@@ -1,7 +1,10 @@
 const fs = require('node:fs')
 const path = require('node:path')
+const { execFileSync } = require('node:child_process')
 const { Arch } = require('builder-util')
 const { verifyPeArchitecture } = require('./scripts/windows-pe')
+
+const hasMacSigningCredentials = Boolean(process.env.CSC_LINK || process.env.CSC_NAME)
 
 module.exports = {
   appId: 'com.bilidownloader.app',
@@ -73,10 +76,13 @@ module.exports = {
     artifactName: '${productName}-${version}-macos-${arch}.${ext}',
     icon: 'electron/build/icon.icns',
     category: 'public.app-category.utilities',
-    hardenedRuntime: true,
+    identity: hasMacSigningCredentials ? undefined : null,
+    hardenedRuntime: hasMacSigningCredentials,
     gatekeeperAssess: false,
-    entitlements: 'electron/build/entitlements.mac.plist',
-    entitlementsInherit: 'electron/build/entitlements.mac.plist'
+    ...(hasMacSigningCredentials ? {
+      entitlements: 'electron/build/entitlements.mac.plist',
+      entitlementsInherit: 'electron/build/entitlements.mac.plist'
+    } : {})
   },
   
   linux: {
@@ -113,5 +119,11 @@ module.exports = {
   
   electronDownload: {
     mirror: 'https://npmmirror.com/mirrors/electron/'
+  },
+
+  afterPack({ appOutDir, electronPlatformName, packager }) {
+    if (electronPlatformName !== 'darwin' || hasMacSigningCredentials) return
+    const appPath = path.join(appOutDir, `${packager.appInfo.productFilename}.app`)
+    execFileSync('codesign', ['--force', '--deep', '--sign', '-', appPath], { stdio: 'inherit' })
   }
 }

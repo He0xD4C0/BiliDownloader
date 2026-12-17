@@ -139,16 +139,16 @@ function safeFilenamePart(value, limit, fallback) {
   return /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?: *\.|$)/i.test(part) ? '_' + part : part
 }
 
-function downloadFilename(video, page, useSubdir) {
+function downloadFilename(video, page, useSubdir, extension = '.mp4') {
   const title = safeFilenamePart(video.title, 120, '未命名视频')
-  if (!(video.pages?.length > 1)) return title + '.mp4'
+  if (!(video.pages?.length > 1)) return title + extension
   const number = page?.page || 1
   const width = Math.max(2, String(video.pages.at(-1).page).length)
   const label = 'P' + String(number).padStart(width, '0')
   const episode = safeFilenamePart(page?.title, 60, '第 ' + number + ' 集')
   return useSubdir
-    ? path.join(title, label + ' - ' + episode + '.mp4')
-    : title + ' - ' + label + ' - ' + episode + '.mp4'
+    ? path.join(title, label + ' - ' + episode + extension)
+    : title + ' - ' + label + ' - ' + episode + extension
 }
 
 function cookieHeader(cookies = {}) {
@@ -173,7 +173,19 @@ function resolveFfmpegPath() {
   }
   const binary = require('ffmpeg-static')
   if (!binary) throw new Error('未找到 FFmpeg，可执行文件未正确安装')
-  return app.isPackaged ? binary.replace('app.asar', 'app.asar.unpacked') : binary
+  const resolved = app.isPackaged
+    ? binary.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2')
+    : binary
+  if (process.platform === 'darwin' && !fs.existsSync(resolved)) {
+    throw new Error(`未找到 FFmpeg: ${resolved}`)
+  }
+  return resolved
+}
+
+function defaultDownloadDirectory(platform, { downloads, home, userProfile }) {
+  if (platform === 'darwin') return path.join(downloads, 'BiliDownloader')
+  if (platform === 'win32') return path.join(userProfile || home, 'Downloads', 'BiliDownloader')
+  return path.join(home, 'Downloads', 'BiliDownloader')
 }
 
 function serializeError(error) {
@@ -214,9 +226,11 @@ class ApplicationService extends EventEmitter {
 
   initialize() {
     const dataDirectory = app.getPath('userData')
-    const downloadDirectory = process.platform === 'win32'
-      ? path.join(process.env.USERPROFILE || app.getPath('home'), 'Downloads', 'BiliDownloader')
-      : path.join(app.getPath('home'), 'Downloads', 'BiliDownloader')
+    const downloadDirectory = defaultDownloadDirectory(process.platform, {
+      downloads: process.platform === 'darwin' ? app.getPath('downloads') : null,
+      home: app.getPath('home'),
+      userProfile: process.env.USERPROFILE
+    })
     this.statePath = path.join(dataDirectory, 'application-state.json')
     this.settings = {
       default_download_path: downloadDirectory,
@@ -317,6 +331,13 @@ class ApplicationService extends EventEmitter {
       bilibiliCookies: this.serializeCookies()
     }, null, 2))
     fs.renameSync(temporaryPath, this.statePath)
+    if (process.platform !== 'win32') {
+      try {
+        fs.chmodSync(this.statePath, 0o600)
+      } catch (error) {
+        console.warn('设置应用状态文件权限失败:', error)
+      }
+    }
   }
 
   async request({ method = 'GET', url, data, params = {} }) {
@@ -544,7 +565,8 @@ class ApplicationService extends EventEmitter {
     const directory = input.download_path || this.settings.default_download_path
     // 文件夹归类：仅多P视频且开启"下载到子目录"时，保存到以视频标题命名的子文件夹，文件名为 分P号+分P名称
     const useSubdir = isMultiPage && input.download_to_subdir !== false
-    const filePath = path.join(directory, downloadFilename(video, page, useSubdir))
+    const audioOnly = input.audio_only === true
+    const filePath = path.join(directory, downloadFilename(video, page, useSubdir, audioOnly ? '.m4a' : '.mp4'))
     const cid = page?.cid || video.cid || pages[0]?.cid
     const planned = Number(input.quality_by_cid?.[cid])
     return {
@@ -560,7 +582,8 @@ class ApplicationService extends EventEmitter {
       planned_quality: Number.isSafeInteger(planned) && planned > 0 ? planned : null,
       actual_quality: null,
       resume_state: null,
-      format: 'mp4',
+      format: audioOnly ? 'm4a' : 'mp4',
+      audio_only: audioOnly,
       subdir: useSubdir,
       base_filename: path.basename(filePath),
       file_path: this.availableDownloadPath(filePath, taskId),
@@ -661,6 +684,7 @@ class ApplicationService extends EventEmitter {
     if (!Array.isArray(input.cids) || !input.cids.length) throw new Error('请选择要下载的分集')
     const video = await this.getVideoInfo({ bvid: input.bvid, aid: input.aid, withQualities: false })
     const pages = this.selectedDownloadPages(video, input.cids)
+    const audioOnly = input.audio_only === true
     const result = []
     for (let offset = 0; offset < pages.length; offset += 3) {
       result.push(...await Promise.all(pages.slice(offset, offset + 3).map(async page => {
@@ -670,7 +694,9 @@ class ApplicationService extends EventEmitter {
             audio_quality: input.audio_quality
           })
           const quality = chooseQuality(this.getAvailableQualities(play), Number(input.quality))
-          return { cid: page.cid, page: page.page, quality, status: quality ? 'ready' : 'no_stream' }
+          const hasAudio = (play.dash?.audio || []).some(stream => stream.baseUrl || stream.base_url)
+          const hasStream = audioOnly ? hasAudio : Boolean(quality)
+          return { cid: page.cid, page: page.page, quality, status: hasStream ? 'ready' : 'no_stream' }
         } catch {
           return { cid: page.cid, page: page.page, quality: null, status: 'unavailable' }
         }
@@ -770,42 +796,58 @@ class ApplicationService extends EventEmitter {
         const playInfo = await this.getPlayUrl({ ...task, quality: expectedQuality }, signal)
         signal.throwIfAborted()
         const actual = chooseQuality(this.getAvailableQualities(playInfo), expectedQuality)
-        const combinedStream = playInfo.durl?.length === 1 ? playInfo.durl[0] : null
-        const videoStreams = (playInfo.dash?.video || []).filter(item =>
-          (actual ? Number(item.id) === actual.qn : !combinedStream?.url) && (item.baseUrl || item.base_url))
-        const previousVideo = tracks?.video || tracks?.output
-        const videoStream = videoStreams.find(item => trackIdentity(task, 'video', item) === previousVideo?.identity) || videoStreams[0]
         const audioStreams = (playInfo.dash?.audio || []).filter(item => item.baseUrl || item.base_url)
-        const audioStream = audioStreams.find(item => trackIdentity(task, 'audio', item) === tracks?.audio?.identity) ||
-          audioStreams.find(item => item.id === Number(task.audio_quality)) || audioStreams[0]
-        const videoUrls = downloadSources(videoStream, previousVideo)
-        const audioUrls = downloadSources(audioStream, tracks?.audio)
-        const combinedUrls = videoUrls.length ? [] : downloadSources(combinedStream, tracks?.output)
-        if (!videoUrls.length && !combinedUrls.length) throw new Error('未找到可下载的视频流')
-        const mode = videoUrls.length && audioUrls.length && task.auto_merge !== false ? 'dash' : 'single'
-        if (task.resume_checkpoint && task.resume_checkpoint.mode !== mode) throw new RestartRequiredError()
-        task.resume_checkpoint ??= { mode, tracks: {} }
-        task.actual_quality = actual?.qn ?? null
-        this.emitTask(task)
-        fs.mkdirSync(path.dirname(task.file_path), { recursive: true })
-
-        if (mode === 'dash') {
-          const videoIdentity = trackIdentity(task, 'video', videoStream)
-          const audioIdentity = trackIdentity(task, 'audio', audioStream)
-          if ((tracks?.video?.complete && tracks.video.identity !== videoIdentity) ||
-              (tracks?.audio?.complete && tracks.audio.identity !== audioIdentity)) throw new RestartRequiredError()
-          if (!tracks?.video?.complete) {
-            await this.downloadTrack(videoUrls, video, task, signal, { kind: 'video', identity: videoIdentity, progressEnd: 70 })
-          }
-          signal.throwIfAborted()
-          if (!tracks?.audio?.complete) {
-            await this.downloadTrack(audioUrls, audio, task, signal, {
-              kind: 'audio', identity: audioIdentity, progressStart: 70, progressEnd: 90
-            })
-          }
+        if (task.audio_only) {
+          const audioStream = audioStreams.find(item =>
+            trackIdentity(task, 'audio', item) === (tracks?.output || tracks?.audio)?.identity) ||
+            audioStreams.find(item => item.id === Number(task.audio_quality)) || audioStreams[0]
+          const audioUrls = downloadSources(audioStream, tracks?.output || tracks?.audio)
+          if (!audioUrls.length) throw new Error('未找到可下载的音频流')
+          const mode = 'single'
+          if (task.resume_checkpoint && task.resume_checkpoint.mode !== mode) throw new RestartRequiredError()
+          task.resume_checkpoint ??= { mode, tracks: {} }
+          task.actual_quality = actual?.qn ?? null
+          this.emitTask(task)
+          fs.mkdirSync(path.dirname(task.file_path), { recursive: true })
+          const identity = trackIdentity(task, 'audio', audioStream, actual?.qn)
+          await this.downloadTrack(audioUrls, output, task, signal, { identity })
         } else {
-          const identity = trackIdentity(task, videoStream ? 'video' : 'combined', videoStream, actual?.qn)
-          await this.downloadTrack(videoUrls.length ? videoUrls : combinedUrls, output, task, signal, { identity })
+          const combinedStream = playInfo.durl?.length === 1 ? playInfo.durl[0] : null
+          const videoStreams = (playInfo.dash?.video || []).filter(item =>
+            (actual ? Number(item.id) === actual.qn : !combinedStream?.url) && (item.baseUrl || item.base_url))
+          const previousVideo = tracks?.video || tracks?.output
+          const videoStream = videoStreams.find(item => trackIdentity(task, 'video', item) === previousVideo?.identity) || videoStreams[0]
+          const audioStream = audioStreams.find(item => trackIdentity(task, 'audio', item) === tracks?.audio?.identity) ||
+            audioStreams.find(item => item.id === Number(task.audio_quality)) || audioStreams[0]
+          const videoUrls = downloadSources(videoStream, previousVideo)
+          const audioUrls = downloadSources(audioStream, tracks?.audio)
+          const combinedUrls = videoUrls.length ? [] : downloadSources(combinedStream, tracks?.output)
+          if (!videoUrls.length && !combinedUrls.length) throw new Error('未找到可下载的视频流')
+          const mode = videoUrls.length && audioUrls.length && task.auto_merge !== false ? 'dash' : 'single'
+          if (task.resume_checkpoint && task.resume_checkpoint.mode !== mode) throw new RestartRequiredError()
+          task.resume_checkpoint ??= { mode, tracks: {} }
+          task.actual_quality = actual?.qn ?? null
+          this.emitTask(task)
+          fs.mkdirSync(path.dirname(task.file_path), { recursive: true })
+
+          if (mode === 'dash') {
+            const videoIdentity = trackIdentity(task, 'video', videoStream)
+            const audioIdentity = trackIdentity(task, 'audio', audioStream)
+            if ((tracks?.video?.complete && tracks.video.identity !== videoIdentity) ||
+                (tracks?.audio?.complete && tracks.audio.identity !== audioIdentity)) throw new RestartRequiredError()
+            if (!tracks?.video?.complete) {
+              await this.downloadTrack(videoUrls, video, task, signal, { kind: 'video', identity: videoIdentity, progressEnd: 70 })
+            }
+            signal.throwIfAborted()
+            if (!tracks?.audio?.complete) {
+              await this.downloadTrack(audioUrls, audio, task, signal, {
+                kind: 'audio', identity: audioIdentity, progressStart: 70, progressEnd: 90
+              })
+            }
+          } else {
+            const identity = trackIdentity(task, videoStream ? 'video' : 'combined', videoStream, actual?.qn)
+            await this.downloadTrack(videoUrls.length ? videoUrls : combinedUrls, output, task, signal, { identity })
+          }
         }
       }
 
@@ -1431,4 +1473,4 @@ class ApplicationService extends EventEmitter {
   }
 }
 
-module.exports = { ApplicationService }
+module.exports = { ApplicationService, defaultDownloadDirectory }

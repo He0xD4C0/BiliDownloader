@@ -9,7 +9,7 @@ const { setImmediate: nextTurn } = require('node:timers/promises')
 const { loadApplicationService, makeMockApp, tempDir } = require('./helpers/mock-electron')
 
 const mockApp = makeMockApp()
-const { ApplicationService } = loadApplicationService({ app: mockApp })
+const { ApplicationService, defaultDownloadDirectory } = loadApplicationService({ app: mockApp })
 const sep = path.sep;
 
 const multiPageVideo = {
@@ -64,6 +64,18 @@ describe('buildTaskBase：分P下载到子目录归类', () => {
     }
     const reserved = svc.buildTaskBase({ ...singlePageVideo, title: 'CON.txt.' }, singlePageVideo.pages[0], {}, 1)
     assert.equal(path.basename(reserved.file_path), '_CON.txt.mp4')
+  })
+
+  it('只下载音频时保存为 m4a 并保留分P子目录规则', () => {
+    const task = svc.buildTaskBase(multiPageVideo, multiPageVideo.pages[0], { audio_only: true }, 1)
+    assert.equal(task.audio_only, true)
+    assert.equal(task.format, 'm4a')
+    assert.equal(path.extname(task.file_path), '.m4a')
+    assert.equal(path.basename(task.file_path), 'P01 - 第一集.m4a')
+    assert.equal(task.subdir, true)
+    const flat = svc.buildTaskBase(singlePageVideo, singlePageVideo.pages[0], { audio_only: true }, 1)
+    assert.equal(path.basename(flat.file_path), '单P视频.m4a')
+    assert.equal(flat.subdir, false)
   })
 
   it('长中文和 emoji 标题生成可在磁盘创建的文件名', () => {
@@ -142,6 +154,14 @@ describe('分集、可用画质和解析错误', () => {
     await assert.rejects(svc.startBatchDownload({ bvid: video.bvid, cids: [] }), /请选择/)
     assert.equal(svc.tasks.length, 0)
   })
+
+  it('只下载音频时预检只要求音频流', async () => {
+    svc.getPlayUrl = async ({ cid }) => ({
+      dash: { video: [stream(80)], audio: cid === 101 ? [{ baseUrl: 'https://example.invalid/audio' }] : [] }
+    })
+    const preview = await svc.previewDownload({ bvid: video.bvid, cids: [101, 103], quality: 80, audio_only: true })
+    assert.deepEqual(preview.map(item => [item.page, item.status]), [[1, 'ready'], [3, 'no_stream']])
+  })
 })
 
 describe('deleteTask：删除文件后的空子文件夹清理', () => {
@@ -181,10 +201,21 @@ describe('deleteTask：删除文件后的空子文件夹清理', () => {
 })
 
 describe('设置默认值', () => {
+  it('macOS 默认下载目录使用系统 Downloads 路径', () => {
+    const downloads = path.join(os.tmpdir(), 'Users', 'example', 'Downloads')
+    assert.equal(defaultDownloadDirectory('darwin', { downloads }), path.join(downloads, 'BiliDownloader'))
+    assert.equal(defaultDownloadDirectory('win32', { home: '/home/example', userProfile: 'C:\\Users\\example' }),
+      path.join('C:\\Users\\example', 'Downloads', 'BiliDownloader'))
+    assert.equal(defaultDownloadDirectory('linux', { home: '/home/example' }),
+      path.join('/home/example', 'Downloads', 'BiliDownloader'))
+  })
+
   it('初始化时并行数/限速/低速自动暂停默认值正确', (t) => {
     const fakeProfile = tempDir('bili-profile-')
     const originalGetPath = mockApp.getPath
-    t.mock.method(mockApp, 'getPath', name => name === 'home' ? fakeProfile : originalGetPath(name))
+    t.mock.method(mockApp, 'getPath', name => name === 'home'
+      ? fakeProfile
+      : name === 'downloads' ? path.join(fakeProfile, 'Downloads') : originalGetPath(name))
     const oldProfile = process.env.USERPROFILE
     process.env.USERPROFILE = fakeProfile
     let svc
@@ -349,6 +380,29 @@ describe('下载任务状态机', () => {
     assert.equal(svc.getTask(task.task_id).status, 'completed')
     assert.equal(svc.getTask(task.task_id).planned_quality_name, '720P')
     assert.equal(svc.getTask(task.task_id).actual_quality_name, '480P')
+  })
+
+  it('只下载音频时跳过视频流并保存为 m4a', async () => {
+    const requested = []
+    svc.getPlayUrl = async () => ({
+      dash: {
+        video: [{ id: 80, baseUrl: 'https://example.invalid/video.m4s' }],
+        audio: [{ id: 30216, baseUrl: 'https://example.invalid/audio.m4s' }]
+      }
+    })
+    svc.mergeStreams = async () => { throw new Error('只下载音频不应合并音视频') }
+    svc.downloadStream = async (url, destination) => {
+      requested.push(url)
+      fs.writeFileSync(destination, 'audio-bytes')
+    }
+    const task = await start({ audio_only: true, audio_quality: 30216 })
+    await nextTurn()
+    assert.deepEqual(requested, ['https://example.invalid/audio.m4s'])
+    assert.equal(task.audio_only, true)
+    assert.equal(task.format, 'm4a')
+    assert.equal(path.extname(task.file_path), '.m4a')
+    assert.equal(svc.getTask(task.task_id).status, 'completed')
+    assert.equal(fs.readFileSync(task.file_path, 'utf8'), 'audio-bytes')
   })
 
   it('按确认时的任务范围暂停和清理，保留后来完成的任务及文件', async () => {

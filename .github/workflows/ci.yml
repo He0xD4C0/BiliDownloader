@@ -1,23 +1,21 @@
-name: Release
+name: CI
 
 on:
-  workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish the release after verification
-        type: boolean
-        default: false
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'release-v*.*.*'
 
 permissions:
   contents: read
 
 concurrency:
-  group: release
-  cancel-in-progress: false
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.value }}
@@ -28,6 +26,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          cache: npm
       - run: npm ci --ignore-scripts
       - run: |
           node --check electron/application-service.js
@@ -39,10 +38,62 @@ jobs:
         run: |
           version=$(node -p "require('./package.json').version")
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^release-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]
+            [[ "${BASH_REMATCH[1]}" == "$version" ]]
+          fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
+  mac_package:
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: macos-15-intel
+          - arch: arm64
+            runner: macos-15
+    env:
+      ARCH: ${{ matrix.arch }}
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      npm_config_arch: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: mac-${{ matrix.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            mac-${{ matrix.arch }}-
+      - run: npm ci
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      - name: Install target Electron runtime
+        run: node node_modules/electron/install.js
+      - run: npm run build:frontend
+      - name: Build macOS package
+        run: npx electron-builder --mac dmg "--$ARCH" --publish never
+      - name: Verify macOS package
+        run: node test/macos-package-smoke.js "$ARCH"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist-electron/BiliDownloader-${{ needs.verify.outputs.version }}-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+          retention-days: 7
+
   build_ffmpeg:
-    if: github.ref == 'refs/heads/main'
+    if: startsWith(github.ref, 'refs/tags/release-v')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -63,6 +114,7 @@ jobs:
           if-no-files-found: error
 
   package:
+    if: startsWith(github.ref, 'refs/tags/release-v')
     needs: [verify, build_ffmpeg]
     runs-on: windows-2022
     strategy:
@@ -77,6 +129,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+          cache: npm
       - run: |
           if ($env:ARCH -eq 'arm64') { npm ci --ignore-scripts } else { npm ci }
         env:
@@ -109,6 +162,7 @@ jobs:
           if-no-files-found: error
 
   test_package:
+    if: startsWith(github.ref, 'refs/tags/release-v')
     needs: [verify, package]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -161,8 +215,8 @@ jobs:
           node test/windows-package-smoke.js verify $appDir "$env:RUNNER_TEMP/bili-dash-fixtures" $ffprobe $env:ARCH
 
   publish:
-    if: inputs.publish
-    needs: [verify, package, test_package]
+    if: startsWith(github.ref, 'refs/tags/release-v')
+    needs: [verify, mac_package, package, test_package]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -170,6 +224,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: windows-*64
+          path: release-assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macos-*64
           path: release-assets
           merge-multiple: true
       - uses: actions/download-artifact@v4
@@ -182,28 +241,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          assets=("release-assets/BiliDownloader-$VERSION-windows-x64.exe" "release-assets/BiliDownloader-$VERSION-windows-arm64.exe" release-assets/ffmpeg-*-win-arm64-source.tar.xz)
+          tag="release-v$VERSION"
+          [[ "$GITHUB_REF_NAME" == "$tag" ]]
+          tag_type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.type)
+          tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
+          if [[ "$tag_type" == "tag" ]]; then
+            tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_sha" --jq .object.sha)
+          fi
+          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "Tag $tag refers to $tag_sha, expected $GITHUB_SHA" >&2
+            exit 1
+          fi
+          assets=(
+            "release-assets/BiliDownloader-$VERSION-windows-x64.exe"
+            "release-assets/BiliDownloader-$VERSION-windows-arm64.exe"
+            "release-assets/BiliDownloader-$VERSION-macos-x64.dmg"
+            "release-assets/BiliDownloader-$VERSION-macos-arm64.dmg"
+            release-assets/ffmpeg-*-win-arm64-source.tar.xz
+          )
           for asset in "${assets[@]}"; do
             test -s "$asset"
           done
-          if tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" --jq .object.sha 2>&1); then
-            if [[ "$tag" != "$GITHUB_SHA" ]]; then
-              echo "Tag $VERSION already refers to a different commit" >&2
-              exit 1
-            fi
-          elif [[ "$tag" != *'(HTTP 404)'* ]]; then
-            printf '%s\n' "$tag" >&2
-            exit 1
-          fi
-          if existing=$(gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish \
+          if existing=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish \
             --jq '[.isDraft, .targetCommitish] | @tsv' 2>/dev/null); then
             if [[ "$existing" != $'true\t'"$GITHUB_SHA" ]]; then
-              echo "Release $VERSION already exists for another run or is public" >&2
+              echo "Release $tag already exists for another run or is public" >&2
               exit 1
             fi
           else
-            gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
               --title "BiliDownloader $VERSION" --generate-notes
           fi
-          gh release upload "$VERSION" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$VERSION" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          gh release upload "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest

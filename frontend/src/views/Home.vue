@@ -1,39 +1,15 @@
 <template>
   <div class="workspace">
-    <section class="workspace-intro" aria-labelledby="workspace-title">
-      <div class="intro-main">
-        <h1 id="workspace-title">下载工作台</h1>
-        <p>使用 B 站链接、BV 号或 AV 号创建下载。</p>
-        <el-button :icon="Plus" class="intro-action" size="large" @click="emit('new-download')">
-          新建下载
-        </el-button>
-      </div>
-
-      <dl class="transfer-summary">
-        <div>
-          <dt><el-icon><TrendCharts /></el-icon> 总下载速度</dt>
-          <dd>{{ downloadStore.downloadSpeed ? formatSpeed(downloadStore.downloadSpeed) : '0 KB/s' }}</dd>
-        </div>
-        <div>
-          <dt><el-icon><Operation /></el-icon> 活动任务 / 并行上限</dt>
-          <dd>{{ downloadStore.activeTasks }} <span>/ {{ downloadStore.maxConcurrentDownloads }}</span></dd>
-        </div>
-      </dl>
-    </section>
-
-    <dl class="stat-strip" aria-label="任务统计">
-      <div v-for="stat in taskStats" :key="stat.label" class="stat-cell" :class="stat.tone">
-        <dt>
-          <el-icon class="stat-icon" aria-hidden="true"><component :is="stat.icon" /></el-icon>
-          {{ stat.label }}
-        </dt>
-        <dd>{{ stat.value }}</dd>
-      </div>
-    </dl>
-
     <section class="tasks-section" aria-labelledby="tasks-title">
       <div class="tasks-header">
-        <h2 id="tasks-title" ref="taskHeading" tabindex="-1">下载任务</h2>
+        <div class="tasks-heading">
+          <h1 id="tasks-title" ref="taskHeading" tabindex="-1">{{ activeViewLabel }}</h1>
+          <p class="tasks-summary">
+            <span>{{ totalTasks }} 项任务</span>
+            <span>总下载速度 {{ downloadStore.downloadSpeed ? formatSpeed(downloadStore.downloadSpeed) : '0 KB/s' }}</span>
+            <span>活动任务 {{ downloadStore.activeTasks }} / 并行上限 {{ downloadStore.maxConcurrentDownloads }}</span>
+          </p>
+        </div>
         <div class="header-actions">
           <ConcurrencyControl v-model="downloadStore.settings.max_concurrent_downloads" />
           <SpeedLimitControl v-model="downloadStore.settings.download_speed_limit" />
@@ -48,11 +24,7 @@
             {{ actionTaskIds.length ? '返回原视图' : '查看全部' }}
           </el-button>
         </div>
-        <el-radio-group v-else v-model="filterStatus" aria-label="按任务状态筛选">
-          <el-radio-button v-for="filter in taskFilters" :key="filter.value" :value="filter.value">
-            {{ filter.label }}
-          </el-radio-button>
-        </el-radio-group>
+        <span v-else class="view-caption">{{ activeViewLabel }} · 共 {{ totalTasks }} 项</span>
 
         <el-dropdown
           v-if="tasks.length"
@@ -185,20 +157,37 @@
               <td>
                 <div class="row-actions">
                   <el-button
-                    v-if="row.status === 'downloading' || row.status === 'merging'"
-                    link size="small" type="primary" :disabled="busyTaskIds.has(row.task_id)"
+                    v-if="canPause(row)"
+                    link size="small" type="primary" :icon="VideoPause"
+                    :disabled="busyTaskIds.has(row.task_id)"
+                    :aria-label="'暂停 ' + (row.title || row.task_id)"
                     @click="changeTask(row, 'pause')"
                   >暂停</el-button>
                   <el-button
                     v-if="isStopped(row)"
-                    link size="small" type="primary" :disabled="busyTaskIds.has(row.task_id)"
+                    link size="small" type="primary"
+                    :icon="requiresRestart(row) ? RefreshRight : VideoPlay"
+                    :disabled="busyTaskIds.has(row.task_id)"
+                    :aria-label="(requiresRestart(row) ? '重新下载 ' : '继续 ') + (row.title || row.task_id)"
                     @click="changeTask(row, requiresRestart(row) ? 'restart' : 'resume')"
                   >{{ requiresRestart(row) ? '重新下载' : '继续' }}</el-button>
                   <template v-if="row.status === 'completed' && row.file_path">
-                    <el-button link size="small" type="primary" @click="openFile(row.file_path)">播放</el-button>
-                    <el-button link size="small" type="primary" @click="openFile(row.file_path, true)">在文件夹中显示</el-button>
+                    <el-button
+                      link size="small" type="primary" :icon="VideoPlay"
+                      :aria-label="'播放 ' + (row.title || row.task_id)"
+                      @click="openFile(row.file_path)"
+                    >播放</el-button>
+                    <el-button
+                      link size="small" type="primary" :icon="FolderOpened"
+                      :aria-label="'在文件夹中显示 ' + (row.title || row.task_id)"
+                      @click="openFile(row.file_path, true)"
+                    >在文件夹中显示</el-button>
                   </template>
-                  <el-button link size="small" type="danger" @click="deleteTask(row.task_id)">删除</el-button>
+                  <el-button
+                    link size="small" type="danger" :icon="Delete"
+                    :aria-label="'删除 ' + (row.title || row.task_id)"
+                    @click="deleteTask(row.task_id)"
+                  >删除</el-button>
                 </div>
               </td>
             </tr>
@@ -210,7 +199,10 @@
         <span class="empty-icon"><el-icon><FolderOpened /></el-icon></span>
         <p>{{ emptyMessage }}</p>
         <el-button v-if="loadFailed" @click="refreshTasks(true)">重试</el-button>
-        <el-button v-else-if="!refreshing && filterStatus && !focusedTaskIds?.length" @click="filterStatus = ''">查看全部</el-button>
+        <el-button
+          v-else-if="!refreshing && downloadStore.activeTaskView !== 'all' && !focusedTaskIds?.length"
+          @click="downloadStore.setActiveTaskView('all')"
+        >查看全部</el-button>
       </div>
 
       <div v-if="totalTasks" class="pagination-bar">
@@ -256,8 +248,8 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Download, Clock, CircleCheck, Folder, FolderOpened, Film, MoreFilled, Operation, Plus, Refresh, TrendCharts } from '@element-plus/icons-vue'
-import { useDownloadStore, type DownloadTask } from '@/stores/download'
+import { Delete, Film, FolderOpened, MoreFilled, Refresh, RefreshRight, VideoPause, VideoPlay } from '@element-plus/icons-vue'
+import { useDownloadStore, type DownloadTask, type TaskView } from '@/stores/download'
 import ConcurrencyControl from '@/components/download/ConcurrencyControl.vue'
 import SpeedLimitControl from '@/components/download/SpeedLimitControl.vue'
 
@@ -265,14 +257,22 @@ const props = defineProps<{ newTaskIds?: string[] }>()
 const emit = defineEmits<{ 'new-download': []; 'clear-new-tasks': [] }>()
 const downloadStore = useDownloadStore()
 
-const taskFilters = [
-  { label: '全部', value: '' },
-  { label: '下载中', value: 'downloading' },
-  { label: '排队中', value: 'pending' },
-  { label: '已暂停', value: 'paused' },
-  { label: '已完成', value: 'completed' },
-  { label: '失败', value: 'failed' }
-]
+const activeViewLabels: Record<TaskView, string> = {
+  all: '全部任务',
+  downloading: '下载中',
+  pending: '等待中',
+  paused: '已暂停',
+  completed: '已完成',
+  failed: '失败'
+}
+const viewStatuses: Record<Exclude<TaskView, 'all'>, Set<string>> = {
+  downloading: new Set(['downloading', 'merging']),
+  pending: new Set(['pending']),
+  paused: new Set(['paused']),
+  completed: new Set(['completed']),
+  failed: new Set(['failed'])
+}
+const activeViewLabel = computed(() => activeViewLabels[downloadStore.activeTaskView])
 
 const refreshing = ref(false)
 const loadFailed = ref(false)
@@ -286,11 +286,10 @@ const emptyMessage = computed(() => {
   if (refreshing.value) return '正在加载任务…'
   if (loadFailed.value) return '任务列表加载失败'
   if (focusedTaskIds.value?.length) return '此视图中的任务已移除'
-  return filterStatus.value ? '没有符合筛选条件的任务' : '暂无下载任务'
+  return downloadStore.activeTaskView !== 'all' ? '没有符合筛选条件的任务' : '暂无下载任务'
 })
 
 // 状态
-const filterStatus = ref('') // 空字符串 = 全部（不筛选）
 const currentPage = ref(1)
 const pageSize = ref(20)
 const selectedTasks = ref<string[]>([])
@@ -307,16 +306,17 @@ const tasks = computed(() => downloadStore.tasks)
 
 /**
  * 排序逻辑：
- * - 不筛选（filterStatus为空）：下载中排最前，其次排队中，最后已完成，同组内按创建时间倒序
- * - 筛选时：只保留该状态的任务，按创建时间倒序
+ * - 全部任务：下载中排最前，其次等待中/已暂停，最后已完成/失败，同组内按创建时间倒序
+ * - 分类视图：只保留该分类的任务，按创建时间倒序
  */
 const displayTasks = computed(() => {
   const ids = new Set(focusedTaskIds.value)
   const filtered = ids.size ? tasks.value.filter(task => ids.has(task.task_id)) : tasks.value.slice()
+  const view = downloadStore.activeTaskView
 
-  if (filterStatus.value && !ids.size) {
+  if (view !== 'all' && !ids.size) {
     return filtered
-      .filter(task => task.status === filterStatus.value)
+      .filter(task => viewStatuses[view].has(task.status))
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
   }
 
@@ -350,13 +350,13 @@ const togglePageSelection = () => {
   selectedTasks.value = allPageTasksSelected.value ? [] : pageTasks.value.map(task => task.task_id)
 }
 
-watch([filterStatus, pageSize], () => { currentPage.value = 1 })
+watch([() => downloadStore.activeTaskView, pageSize], () => { currentPage.value = 1 })
 watch(() => props.newTaskIds, async ids => {
   actionTaskIds.value = []
   currentPage.value = 1
   selectedTasks.value = []
   if (ids?.length) {
-    filterStatus.value = ''
+    downloadStore.setActiveTaskView('all')
     await nextTick()
     taskHeading.value?.focus()
   }
@@ -368,7 +368,7 @@ watch(focusedTaskIds, () => {
 watch(totalTasks, total => {
   currentPage.value = Math.min(currentPage.value, Math.max(1, Math.ceil(total / pageSize.value)))
 })
-watch([currentPage, filterStatus, pageSize], () => { selectedTasks.value = [] })
+watch([currentPage, () => downloadStore.activeTaskView, pageSize], () => { selectedTasks.value = [] })
 watch(pageTasks, visible => {
   const selected = selectedTasks.value.filter(id => visible.some(task => task.task_id === id))
   if (selected.length !== selectedTasks.value.length) selectedTasks.value = selected
@@ -389,13 +389,6 @@ const deleteDialogMessage = computed(() => {
 })
 
 const focusDeleteCancel = () => deleteFooter.value?.querySelector('button')?.focus()
-
-const taskStats = computed(() => [
-  { label: '下载中', value: downloadStore.downloadingTasks.length, icon: Download, tone: 'downloading' },
-  { label: '排队中', value: downloadStore.pendingTasks.length, icon: Clock, tone: 'pending' },
-  { label: '已完成', value: downloadStore.completedTasks.length, icon: CircleCheck, tone: 'completed' },
-  { label: '总任务', value: tasks.value.length, icon: Folder, tone: 'total' }
-])
 
 const isStopped = (task: DownloadTask) => task.status === 'paused' || task.status === 'failed'
 const canPause = (task: DownloadTask) => ['downloading', 'pending', 'merging'].includes(task.status)
@@ -487,7 +480,8 @@ const taskFileInfo = (task: DownloadTask) => {
   const quality = task.actual_quality_name || (
     task.status === 'completed' ? '原选 ' + requested : (task.planned_quality_name || requested)
   )
-  return task.file_size === null ? quality : quality + ' · ' + formatFileSize(task.file_size)
+  const media = task.audio_only ? '仅音频 · ' : ''
+  return media + (task.file_size === null ? quality : quality + ' · ' + formatFileSize(task.file_size))
 }
 
 const qualityChange = (task: DownloadTask) => {
@@ -693,145 +687,10 @@ onMounted(() => refreshTasks())
   gap: 16px;
 }
 
-.workspace-intro {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 24px 40px;
-  border: 1px solid #315b51;
-  border-radius: 20px;
-  padding: clamp(22px, 3vw, 36px);
-  color: #f7fff9;
-  background:
-    radial-gradient(ellipse at right bottom, #295f51 0%, transparent 65%),
-    linear-gradient(120deg, #142b26, #123b33);
-}
-
-.intro-main {
-  h1 {
-    font-size: clamp(30px, 3.4vw, 42px);
-    line-height: 1.15;
-    font-weight: 750;
-    letter-spacing: -0.04em;
-  }
-
-  p {
-    margin-block: 10px 20px;
-    color: #c1d9d0;
-  }
-}
-
-.intro-action {
-  --el-button-text-color: #123528;
-  --el-button-bg-color: #bcf3d6;
-  --el-button-border-color: #bcf3d6;
-  --el-button-hover-text-color: #123528;
-  --el-button-hover-bg-color: #d8fce8;
-  --el-button-hover-border-color: #d8fce8;
-  --el-button-active-text-color: #123528;
-  --el-button-active-bg-color: #a5e5c4;
-  --el-button-active-border-color: #a5e5c4;
-  font-weight: 700;
-}
-
-.transfer-summary {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 14px 24px;
-  padding: 15px 18px;
-  border: 1px solid #709286;
-  border-radius: 14px;
-  background: #0e2d2666;
-
-  dt {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: #cee5dc;
-    white-space: nowrap;
-    font-size: 12px;
-  }
-
-  dd {
-    margin-top: 4px;
-    white-space: nowrap;
-    font-size: clamp(18px, 2.1vw, 26px);
-    font-weight: 700;
-    font-variant-numeric: tabular-nums;
-    letter-spacing: -0.02em;
-
-    span {
-      color: #b7d5c9;
-      font-size: 0.7em;
-      font-weight: 500;
-    }
-  }
-}
-
-.stat-strip,
 .tasks-section {
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 16px;
-}
-
-.stat-strip {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
-.stat-cell {
-  --stat-padding: clamp(10px, 2vw, 22px);
-  position: relative;
-  padding: 14px var(--stat-padding);
-  padding-inline-start: calc(var(--stat-padding) + 48px);
-  border-inline-end: 1px solid var(--line);
-
-  &:last-child {
-    border-inline-end: 0;
-  }
-
-  dt {
-    font-size: 12px;
-    color: var(--muted);
-    white-space: nowrap;
-  }
-
-  dd {
-    font-size: 22px;
-    font-weight: 700;
-    line-height: 1.25;
-    font-variant-numeric: tabular-nums;
-  }
-}
-
-.stat-icon {
-  position: absolute;
-  inset-inline-start: var(--stat-padding);
-  inset-block-start: 50%;
-  translate: 0 -50%;
-  width: 38px;
-  height: 38px;
-  border-radius: 10px;
-  font-size: 19px;
-  background: var(--surface-raised);
-  color: var(--muted);
-
-  .stat-cell.downloading & {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .stat-cell.pending & {
-    background: var(--el-color-warning-light-9);
-    color: var(--el-color-warning-dark-2);
-  }
-
-  .stat-cell.completed & {
-    background: var(--el-color-success-light-9);
-    color: var(--el-color-success-dark-2);
-  }
 }
 
 .tasks-section {
@@ -853,11 +712,29 @@ onMounted(() => refreshTasks())
   justify-content: space-between;
 }
 
-.tasks-header {
-  h2 {
-    font-size: 19px;
+.tasks-heading {
+  min-width: 0;
+
+  h1 {
+    font-size: 20px;
     line-height: 1.3;
+    font-weight: 750;
   }
+}
+
+.tasks-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-block-start: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.view-caption {
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .header-actions,
@@ -890,10 +767,16 @@ onMounted(() => refreshTasks())
   }
 }
 
+.row-actions {
+  gap: 2px 10px;
+}
+
 .table-scroll {
   overflow: auto;
   max-width: 100%;
   max-height: min(620px, 60vh);
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
   border-block: 1px solid var(--line);
 
   &:focus-visible {
@@ -911,7 +794,7 @@ onMounted(() => refreshTasks())
   .col-progress { width: clamp(120px, 15vw, 190px); }
   .col-status { width: 86px; }
   .col-file { width: clamp(125px, 14vw, 158px); }
-  .col-actions { width: 126px; }
+  .col-actions { width: clamp(136px, 15vw, 178px); }
 
   thead {
     position: sticky;
@@ -1113,33 +996,9 @@ onMounted(() => refreshTasks())
   .workspace {
     gap: 12px;
   }
-
-  .workspace-intro {
-    padding-block: 16px;
-  }
-
-  .intro-main p {
-    margin-block: 6px 12px;
-  }
-
-  .stat-cell {
-    padding-block: 10px;
-  }
 }
 
 @media (max-width: 555px) {
-  .stat-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .stat-cell:nth-child(2) {
-    border-inline-end: 0;
-  }
-
-  .stat-cell:nth-child(n + 3) {
-    border-top: 1px solid var(--line);
-  }
-
   .header-actions {
     gap: 8px;
   }

@@ -8,11 +8,13 @@ BiliDownloader 是一个用于解析和下载 B 站视频的独立 Electron 桌�
 
 - 支持 BV 号、AV 号和完整 B 站视频链接
 - 支持分集下载。默认选择链接指定的分集或第 1 集，可手动多选或全选
+- 支持“只下载音频”，只获取音频流并保存为 `.m4a`，不下载视频流
 - 单集保存为 `标题.mp4`。多集默认保存为 `标题/P03 - 第三集.mp4`，关闭子文件夹后保存为 `标题 - P03 - 第三集.mp4`。重名时追加序号
 - 下载前显示可用画质和保存位置。逐集核对画质，对额外回落的分集提示确认，任务记录实际下载画质
 - B 站二维码登录
 - 启动时自动检查登录状态并刷新账号资料和头像
 - 下载任务创建、暂停、恢复、取消和历史记录
+- 左侧边栏按全部/下载中/等待中/已暂停/已完成/失败分类任务并显示数量，任务行按状态提供暂停、继续/重新下载、播放、在文件夹中显示和删除操作
 - 最大并行下载数默认为 4，可在下载任务表格上方直接调整并立即保存；调低上限会自动暂停多余任务，调高上限会自动开始排队任务
 - 支持单线程限速设置（KB/s，0=不限速）：可在表格上方或设置中调整，对运行中的下载即时生效
 - 表格上方提供全量/选中操作栏：全部开始、全部暂停、全部暂停并删除、删除已完成，以及按勾选任务批量操作
@@ -105,13 +107,31 @@ npm run build:linux
 dist-electron/
 ```
 
+macOS 本机构建会生成当前架构的 DMG；未配置 `CSC_LINK`/`CSC_NAME` 签名凭据时使用 ad-hoc 签名且不启用 hardened runtime。从网络下载的未签名构建若被 Gatekeeper 提示，可在 Finder 中右键选择“打开”。本机构建命令示例：
+
+```bash
+npm ci
+node node_modules/electron/install.js
+npm run build:frontend
+npx electron-builder --mac dmg --arm64 --publish never
+```
+
+将 `--arm64` 换成 `--x64` 可构建 Intel 包（`ffmpeg-static` 的二进制随构建主机架构变化，跨架构产物应交给对应架构的 CI runner）。
+
 > 跨平台产物通常应在对应操作系统上构建。Windows 和 Linux 的签名、安装器及系统依赖也需要在目标构建环境中验证。
 
 构建只生成本地产物。发布者可在 `package.json` 的 `bugs.url` 中配置「报告问题」菜单的公开地址。
 
 Windows ARM64 版使用原生 FFmpeg 合并 DASH 音视频。要在本地打包 ARM64 版，先在 x64 Linux 或 WSL 的仓库根目录运行 `bash scripts/build-win-arm64-ffmpeg.sh`，再在 Windows 打包。原生 ARM64 Windows 上安装开发依赖时，先将 PowerShell 环境变量 `FFMPEG_BIN` 指向该脚本生成的 `dist-electron/ffmpeg-win-arm64/ffmpeg.exe` 的绝对路径，再运行 `npm ci`。
 
-GitHub Actions 的 `Release` 工作流默认只构建和验收。通过 `main` 分支运行时，勾选 `publish` 可发布 `package.json` 对应的版本。工作流分别在 x64 和 ARM64 Windows 上验证便携包中的 DASH 合并。发布附件包含 ARM64 FFmpeg 的对应源码与构建脚本，包内许可证位于 `resources/ffmpeg/`。
+## 持续集成与发布
+
+仓库只保留一条 GitHub Actions 工作流 `.github/workflows/ci.yml`：
+
+- 每次 push 到任意分支：执行语法检查、类型检查、单元测试与前端构建；同时在 `macos-15-intel`（x64）和 `macos-15`（arm64）上构建 DMG、校验包内架构/资源并运行打包内 FFmpeg 合并冒烟测试。
+- push `release-vX.Y.Z` tag（`X.Y.Z` 必须与 `package.json` 的 `version` 完全一致）：在以上校验通过后，额外构建并验证 Windows x64/ARM64 便携包及其原生 DASH 合并，最后创建/更新对应 GitHub Release。
+- Release 附件：Windows x64/ARM64 便携包、macOS x64/ARM64 DMG，以及 ARM64 FFmpeg 的源码与构建脚本。包内 FFmpeg 许可证位于 `resources/ffmpeg/`（macOS 位于 `Contents/Resources/app.asar.unpacked/node_modules/ffmpeg-static/`）。
+- 每次 push 的 macOS DMG 作为工作流 artifact 保留 7 天；只有 `release-vX.Y.Z` tag 才会发布到 GitHub Release。
 
 ## 测试
 
