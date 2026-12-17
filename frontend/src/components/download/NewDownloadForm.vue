@@ -58,7 +58,7 @@
               :value="quality.qn"
             />
           </el-select>
-          <p v-if="form.audioOnly" class="form-tip">仅下载音频，忽略视频画质。</p>
+          <p v-if="form.audioOnly" class="form-tip">仅下载音频并封装为 M4A 音频格式，忽略视频画质。</p>
           <p v-if="qualityFallback" class="form-tip">{{ qualityFallback }}</p>
           <p v-if="!videoInfo.available_qualities.length" class="form-tip field-error">
             第 {{ initialPage }} 集暂无可用画质。请修改链接后重试。

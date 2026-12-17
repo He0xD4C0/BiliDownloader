@@ -384,6 +384,7 @@ describe('下载任务状态机', () => {
 
   it('只下载音频时跳过视频流并保存为 m4a', async () => {
     const requested = []
+    const remuxed = []
     svc.getPlayUrl = async () => ({
       dash: {
         video: [{ id: 80, baseUrl: 'https://example.invalid/video.m4s' }],
@@ -391,6 +392,11 @@ describe('下载任务状态机', () => {
       }
     })
     svc.mergeStreams = async () => { throw new Error('只下载音频不应合并音视频') }
+    svc.remuxAudio = async (input, destination) => {
+      assert.equal(fs.readFileSync(input, 'utf8'), 'audio-bytes')
+      remuxed.push(destination)
+      fs.writeFileSync(destination, 'm4a-container')
+    }
     svc.downloadStream = async (url, destination) => {
       requested.push(url)
       fs.writeFileSync(destination, 'audio-bytes')
@@ -402,7 +408,11 @@ describe('下载任务状态机', () => {
     assert.equal(task.format, 'm4a')
     assert.equal(path.extname(task.file_path), '.m4a')
     assert.equal(svc.getTask(task.task_id).status, 'completed')
-    assert.equal(fs.readFileSync(task.file_path, 'utf8'), 'audio-bytes')
+    assert.equal(remuxed.length, 1)
+    assert.equal(remuxed[0], svc.temporaryDownloadPaths(task).audioOutput)
+    assert.equal(fs.readFileSync(task.file_path, 'utf8'), 'm4a-container')
+    assert.equal(fs.existsSync(svc.temporaryDownloadPaths(task).output), false)
+    assert.equal(fs.existsSync(remuxed[0]), false)
   })
 
   it('按确认时的任务范围暂停和清理，保留后来完成的任务及文件', async () => {

@@ -632,7 +632,12 @@ class ApplicationService extends EventEmitter {
 
   temporaryDownloadPaths(task) {
     const base = path.join(path.dirname(task.file_path), `.bili-${task.task_id}`)
-    return { output: `${base}.part.mp4`, video: `${base}.video.tmp`, audio: `${base}.audio.tmp` }
+    return {
+      output: `${base}.part.mp4`,
+      video: `${base}.video.tmp`,
+      audio: `${base}.audio.tmp`,
+      audioOutput: `${base}.remux.m4a`
+    }
   }
 
   async startDownload(input) {
@@ -746,8 +751,9 @@ class ApplicationService extends EventEmitter {
 
   removeTemporaryFiles(task, keepSources = false) {
     if (!task.file_path) return
-    const { output, video, audio } = this.temporaryDownloadPaths(task)
-    for (const file of keepSources ? [output] : [output, video, audio]) fs.rmSync(file, { force: true })
+    const { output, video, audio, audioOutput } = this.temporaryDownloadPaths(task)
+    const files = keepSources ? [output, audioOutput] : [output, video, audio, audioOutput]
+    for (const file of files) fs.rmSync(file, { force: true })
   }
 
   publishDownload(task, output) {
@@ -774,7 +780,7 @@ class ApplicationService extends EventEmitter {
   }
 
   async runDownload(task, signal) {
-    const { output, video, audio } = this.temporaryDownloadPaths(task)
+    const { output, video, audio, audioOutput } = this.temporaryDownloadPaths(task)
     try {
       signal.throwIfAborted()
       if (task.restart_requested) {
@@ -857,10 +863,17 @@ class ApplicationService extends EventEmitter {
         await this.mergeStreams(video, audio, output, signal)
       }
 
+      let publishSource = output
+      if (task.audio_only) {
+        this.transitionTask(task, 'merging', { progress: 90 })
+        await this.remuxAudio(output, audioOutput, signal)
+        publishSource = audioOutput
+      }
+
       signal.throwIfAborted()
-      const fileSize = fs.statSync(output).size
+      const fileSize = fs.statSync(publishSource).size
       if (!fileSize) throw new Error('下载文件为空')
-      const filePath = this.publishDownload(task, output)
+      const filePath = this.publishDownload(task, publishSource)
       delete task.resume_checkpoint
       this.slowRetries.delete(task.task_id)
       this.transitionTask(task, 'completed', {
@@ -884,6 +897,9 @@ class ApplicationService extends EventEmitter {
           if (task.status === 'cancelled') this.persist()
         } else if (task.resume_checkpoint?.mode === 'dash') {
           fs.rmSync(output, { force: true })
+        }
+        if (task.status !== 'completed' && task.status !== 'cancelled') {
+          fs.rmSync(audioOutput, { force: true })
         }
 
         if (task.resume_checkpoint && !this.deletingTasks.has(task.task_id)) {
@@ -1122,6 +1138,35 @@ class ApplicationService extends EventEmitter {
         if (processError) return reject(processError)
         if (code === 0) return resolve()
         reject(new Error(`音视频合并失败: ${stderr.trim().split('\n').slice(-3).join(' ')}`))
+      })
+    })
+  }
+
+  remuxAudio(input, destination, signal) {
+    signal.throwIfAborted()
+    return new Promise((resolve, reject) => {
+      const ffmpeg = spawn(resolveFfmpegPath(), [
+        '-y',
+        '-i', input,
+        '-vn',
+        '-map', '0:a:0',
+        '-c:a', 'copy',
+        '-movflags', '+faststart',
+        '-f', 'ipod',
+        destination
+      ], { windowsHide: true })
+      let stderr = ''
+      let processError
+      const abort = () => ffmpeg.kill('SIGTERM')
+      signal.addEventListener('abort', abort, { once: true })
+      ffmpeg.stderr.on('data', chunk => { stderr += chunk.toString() })
+      ffmpeg.on('error', error => { processError = error })
+      ffmpeg.on('close', code => {
+        signal.removeEventListener('abort', abort)
+        if (signal.aborted) return reject(signal.reason)
+        if (processError) return reject(processError)
+        if (code === 0) return resolve()
+        reject(new Error(`音频封装失败: ${stderr.trim().split('\n').slice(-3).join(' ')}`))
       })
     })
   }

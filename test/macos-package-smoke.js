@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawnSync } = require('node:child_process')
 const asar = require('@electron/asar')
 const { loadApplicationService, makeMockApp, tempDir, SERVICE_PATH } = require('./helpers/mock-electron')
 
@@ -44,7 +44,7 @@ function plistValue(plist, key) {
   return execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print :${key}`, plist], { encoding: 'utf8' }).trim()
 }
 
-function verifyFixtureMerge(ffmpeg) {
+async function verifyFixtureMerge(ffmpeg) {
   const work = tempDir('bili-mac-merge-')
   process.env.FFMPEG_BIN = ffmpeg
   try {
@@ -59,15 +59,30 @@ function verifyFixtureMerge(ffmpeg) {
       '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', audio])
     const { ApplicationService } = loadApplicationService({ app: makeMockApp({ isPackaged: true }) })
     const service = new ApplicationService()
-    return service.mergeStreams(video, audio, output, new AbortController().signal).then(() => {
-      assert(fs.statSync(output).size > 0, 'Merged MP4 must not be empty')
-      verifyFaststart(output)
-      execFileSync(ffmpeg, ['-v', 'error', '-i', output, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'])
-      console.log('packaged ffmpeg: mpeg4 + AAC merge → faststart MP4')
-    }).finally(() => fs.rmSync(work, { recursive: true, force: true }))
-  } catch (error) {
+    const signal = new AbortController().signal
+    await service.mergeStreams(video, audio, output, signal)
+    assert(fs.statSync(output).size > 0, 'Merged MP4 must not be empty')
+    verifyFaststart(output)
+    execFileSync(ffmpeg, ['-v', 'error', '-i', output, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-'])
+    console.log('packaged ffmpeg: mpeg4 + AAC merge → faststart MP4')
+
+    const rawAudio = path.join(work, 'audio-only.m4s')
+    const m4a = path.join(work, 'audio-only.m4a')
+    execFileSync(ffmpeg, ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'sine=frequency=1000:sample_rate=48000',
+      '-t', '1', '-vn', '-c:a', 'aac',
+      '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', rawAudio])
+    await service.remuxAudio(rawAudio, m4a, signal)
+    assert(fs.statSync(m4a).size > 0, 'Remuxed M4A must not be empty')
+    verifyFaststart(m4a)
+    const header = fs.readFileSync(m4a).subarray(0, 16)
+    assert.equal(header.toString('ascii', 4, 8), 'ftyp')
+    assert.equal(header.toString('ascii', 8, 12), 'M4A ', 'Audio-only remux must use M4A brand')
+    const info = spawnSync(ffmpeg, ['-hide_banner', '-i', m4a], { encoding: 'utf8' }).stderr
+    assert.match(info, /Stream #0:\d+.*Audio:/)
+    assert.doesNotMatch(info, /Stream #0:\d+.*Video:/)
+    console.log('packaged ffmpeg: AAC remux → M4A (audio-only, faststart)')
+  } finally {
     fs.rmSync(work, { recursive: true, force: true })
-    throw error
   }
 }
 
